@@ -53,28 +53,27 @@ pipeline {
 
         stage('Terraform Plan') {
             steps {
-                sh '''
-                    set -euo pipefail
+                withCredentials([file(credentialsId: 'flood-risk-tfvars', variable: 'TFVARS_FILE')]) {
+                    sh '''
+                        set -euo pipefail
 
-                    if [ ! -f terraform.tfvars ] && [ -z "${TF_VAR_project_name:-}" ]; then
-                        echo "ERROR: Missing Terraform variables. Provide terraform.tfvars or set TF_VAR_* env vars in Jenkins."
-                        exit 1
-                    fi
+                        cp "$TFVARS_FILE" terraform.tfvars
+                        trap 'rm -f terraform.tfvars; rm -rf "${AWS_HOME:-}"' EXIT
 
-                    # Fix AWS CLI read-only cache issue on Jenkins agent
-                    umask 077
-                    AWS_HOME=$(mktemp -d)
-                    trap 'rm -rf "$AWS_HOME"' EXIT
-                    if [ -d /var/jenkins_home/.aws ]; then
-                        mkdir -p "$AWS_HOME/.aws"
-                        cp -R /var/jenkins_home/.aws/. "$AWS_HOME/.aws/"
-                        chmod -R u+rwX "$AWS_HOME/.aws"
-                        export HOME="$AWS_HOME"
-                    fi
+                        # Fix AWS CLI read-only cache issue on Jenkins agent
+                        umask 077
+                        AWS_HOME=$(mktemp -d)
+                        if [ -d /var/jenkins_home/.aws ]; then
+                            mkdir -p "$AWS_HOME/.aws"
+                            cp -R /var/jenkins_home/.aws/. "$AWS_HOME/.aws/"
+                            chmod -R u+rwX "$AWS_HOME/.aws"
+                            export HOME="$AWS_HOME"
+                        fi
 
-                    terraform init -input=false
-                    terraform plan -input=false -out=tfplan
-                '''
+                        terraform init -input=false
+                        terraform plan -input=false -out=tfplan
+                    '''
+                }
             }
         }
 

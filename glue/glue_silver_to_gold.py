@@ -1,0 +1,264 @@
+"""AWS Glue 4.0 PySpark Job 2: Silver -> Gold + station_thresholds.json.
+
+Produces 6 analytics-ready Parquet tables under s3://<bucket>/gold/ plus a
+lightweight station_thresholds.json file for Phase 2 Lambda 2 cold-start alerts.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from datetime import datetime, timezone
+
+import boto3
+from awsglue.context import GlueContext
+from awsglue.job import Job
+from awsglue.utils import getResolvedOptions
+from pyspark.context import SparkContext
+from pyspark.sql import Window
+from pyspark.sql import functions as F
+
+
+def prefix_has_objects(s3_client, bucket: str, prefix: str) -> bool:
+    resp = s3_client.list_objects_v2(Bucket=bucket, Prefix=prefix, MaxKeys=1)
+    return resp.get("KeyCount", 0) > 0
+
+
+def haversine_km(lat1, lon1, lat2, lon2):
+    r_km = F.lit(6371.0)
+    dlat = F.radians(lat2 - lat1)
+    dlon = F.radians(lon2 - lon1)
+    a = (
+        F.pow(F.sin(dlat / 2.0), 2)
+        + F.cos(F.radians(lat1)) * F.cos(F.radians(lat2)) * F.pow(F.sin(dlon / 2.0), 2)
+    )
+    return F.lit(2.0) * r_km * F.asin(F.sqrt(F.least(F.lit(1.0), a)))
+
+
+def main() -> None:
+    args = getResolvedOptions(sys.argv, ["JOB_NAME", "BUCKET_NAME"])
+    bucket = args["BUCKET_NAME"]
+    run_ts = datetime.now(timezone.utc).isoformat()
+
+    sc = SparkContext()
+    glue_ctx = GlueContext(sc)
+    spark = glue_ctx.spark_session
+    spark.conf.set("spark.sql.sources.partitionOverwriteMode", "dynamic")
+
+    job = Job(glue_ctx)
+    job.init(args["JOB_NAME"], args)
+    s3_client = boto3.client("s3")
+
+    obs = spark.read.parquet(f"s3://{bucket}/silver/daily_observations/").cache()
+
+    # 1. Gold: station_thresholds (10 rows) + JSON lookup for Lambda 2
+    thresholds = obs.groupBy("station", "lat", "lon", "elev").agg(
+        F.expr("percentile_approx(river_discharge, 0.50, 10000)").alias("median_discharge"),
+        F.expr("percentile_approx(river_discharge, 0.90, 10000)").alias("p90_discharge"),
+        F.expr("percentile_approx(river_discharge, 0.95, 10000)").alias("p95_discharge"),
+        F.expr("percentile_approx(river_discharge, 0.99, 10000)").alias("p99_discharge"),
+        F.max("river_discharge").alias("max_discharge"),
+        F.avg("river_discharge").alias("mean_discharge"),
+        F.count("*").alias("obs_count"),
+    )
+    thresholds.write.mode("overwrite").parquet(f"s3://{bucket}/gold/station_thresholds/")
+
+    threshold_lookup = {}
+    for row in thresholds.collect():
+        threshold_lookup[row["station"]] = {
+            "lat": round(float(row["lat"]), 5),
+            "lon": round(float(row["lon"]), 5),
+            "elev": float(row["elev"]),
+            "median": round(float(row["median_discharge"]), 4),
+            "p90": round(float(row["p90_discharge"]), 4),
+            "p95": round(float(row["p95_discharge"]), 4),
+            "p99": round(float(row["p99_discharge"]), 4),
+            "max": round(float(row["max_discharge"]), 4),
+        }
+
+    s3_client.put_object(
+        Bucket=bucket,
+        Key="gold/station_thresholds.json",
+        Body=json.dumps(
+            {"generated_at": run_ts, "stations": threshold_lookup}, indent=2
+        ).encode("utf-8"),
+        ContentType="application/json",
+    )
+
+    # 2. Gold: daily_flood_risk (partitioned by year=)
+    w_rain = Window.partitionBy("station").orderBy("date").rowsBetween(-2, 0)
+    daily_risk = (
+        obs.join(
+            thresholds.select("station", "median_discharge", "p90_discharge", "p95_discharge", "p99_discharge"),
+            on="station",
+            how="inner",
+        )
+        .withColumn("rain_3d", F.sum(F.coalesce(F.col("precipitation_sum"), F.lit(0.0))).over(w_rain))
+        .withColumn(
+            "flow_ratio",
+            F.when(F.col("median_discharge") > 0, F.col("river_discharge") / F.col("median_discharge")).otherwise(F.lit(None)),
+        )
+        .withColumn(
+            "risk_level",
+            F.when(F.col("river_discharge") >= F.col("p99_discharge"), F.lit("Extreme"))
+            .when(F.col("river_discharge") >= F.col("p95_discharge"), F.lit("Warning"))
+            .when(F.col("river_discharge") >= F.col("p90_discharge"), F.lit("Watch"))
+            .otherwise(F.lit("Normal")),
+        )
+        .withColumn("is_p95_plus", F.col("river_discharge") >= F.col("p95_discharge"))
+        .withColumn("is_p99_plus", F.col("river_discharge") >= F.col("p99_discharge"))
+        .select(
+            "station",
+            "date",
+            "year",
+            "month",
+            "lat",
+            "lon",
+            "elev",
+            "precipitation_sum",
+            "rain_sum",
+            "rain_3d",
+            "temperature_2m_max",
+            "temperature_2m_min",
+            "temperature_2m_mean",
+            "river_discharge",
+            "median_discharge",
+            "p90_discharge",
+            "p95_discharge",
+            "p99_discharge",
+            "flow_ratio",
+            "risk_level",
+            "is_p95_plus",
+            "is_p99_plus",
+            "source_layer",
+        )
+    )
+    daily_risk.write.mode("overwrite").partitionBy("year").parquet(
+        f"s3://{bucket}/gold/daily_flood_risk/"
+    )
+
+    # 3. Gold: lag_summary (40 rows: 0d-3d lag correlations per station)
+    w_lag = Window.partitionBy("station").orderBy("date")
+    lag_frames = []
+    for lag_d in (0, 1, 2, 3):
+        lagged = (
+            obs.withColumn("lagged_rain", F.lag("precipitation_sum", lag_d).over(w_lag))
+            .filter(F.col("lagged_rain").isNotNull() & F.col("river_discharge").isNotNull())
+            .groupBy("station")
+            .agg(
+                F.corr("lagged_rain", "river_discharge").alias("pearson_corr"),
+                F.count("*").alias("n_pairs"),
+            )
+            .withColumn("lag_days", F.lit(lag_d))
+        )
+        lag_frames.append(lagged)
+
+    lag_all = lag_frames[0]
+    for lf in lag_frames[1:]:
+        lag_all = lag_all.unionByName(lf)
+
+    w_best = Window.partitionBy("station").orderBy(F.col("pearson_corr").desc_nulls_last())
+    lag_summary = (
+        lag_all.withColumn("_rn", F.row_number().over(w_best))
+        .withColumn("is_best_lag", F.col("_rn") == 1)
+        .drop("_rn")
+        .select("station", "lag_days", "pearson_corr", "n_pairs", "is_best_lag")
+    )
+    lag_summary.write.mode("overwrite").parquet(f"s3://{bucket}/gold/lag_summary/")
+
+    # 4. Gold: gdacs_matches (date overlap + Haversine distance <= 250 km)
+    if prefix_has_objects(s3_client, bucket, "silver/gdacs_events/"):
+        gdacs = spark.read.parquet(f"s3://{bucket}/silver/gdacs_events/")
+        gdacs_matches = (
+            gdacs.alias("g")
+            .join(
+                daily_risk.alias("r"),
+                (F.col("r.date") >= F.col("g.from_date")) & (F.col("r.date") <= F.col("g.to_date")),
+                how="inner",
+            )
+            .withColumn(
+                "distance_km",
+                haversine_km(F.col("g.lat"), F.col("g.lon"), F.col("r.lat"), F.col("r.lon")),
+            )
+            .filter(F.col("distance_km").isNull() | (F.col("distance_km") <= 250.0))
+            .select(
+                F.col("g.event_id").alias("event_id"),
+                F.col("g.name").alias("event_name"),
+                F.col("g.alert").alias("gdacs_alert"),
+                F.col("g.from_date").alias("from_date"),
+                F.col("g.to_date").alias("to_date"),
+                F.col("r.station").alias("station"),
+                F.col("r.date").alias("obs_date"),
+                F.col("r.river_discharge").alias("river_discharge"),
+                F.col("r.flow_ratio").alias("flow_ratio"),
+                F.col("r.risk_level").alias("obs_risk_level"),
+                F.round(F.col("distance_km"), 2).alias("distance_km"),
+            )
+        )
+        gdacs_matches.write.mode("overwrite").parquet(f"s3://{bucket}/gold/gdacs_matches/")
+
+    # 5. Gold: forecast_risk (forecast discharge + daily forecast rain vs thresholds)
+    if prefix_has_objects(s3_client, bucket, "silver/forecast_discharge/"):
+        fd = spark.read.parquet(f"s3://{bucket}/silver/forecast_discharge/")
+        if prefix_has_objects(s3_client, bucket, "silver/forecast_weather/"):
+            fw_daily = (
+                spark.read.parquet(f"s3://{bucket}/silver/forecast_weather/")
+                .withColumn("date", F.to_date("hour"))
+                .groupBy("station", "date")
+                .agg(
+                    F.sum("precipitation").alias("forecast_rain_mm"),
+                    F.max("precipitation").alias("forecast_peak_hourly_mm"),
+                )
+            )
+            fc = fd.join(fw_daily, on=["station", "date"], how="left")
+        else:
+            fc = fd.withColumn("forecast_rain_mm", F.lit(None).cast("double")).withColumn(
+                "forecast_peak_hourly_mm", F.lit(None).cast("double")
+            )
+
+        forecast_risk = (
+            fc.join(
+                thresholds.select("station", "lat", "lon", "median_discharge", "p90_discharge", "p95_discharge", "p99_discharge"),
+                on="station",
+                how="inner",
+            )
+            .withColumn(
+                "forecast_flow_ratio",
+                F.when(F.col("median_discharge") > 0, F.col("river_discharge") / F.col("median_discharge")),
+            )
+            .withColumn(
+                "forecast_risk_level",
+                F.when(F.col("river_discharge") >= F.col("p99_discharge"), F.lit("Extreme"))
+                .when(F.col("river_discharge") >= F.col("p95_discharge"), F.lit("Warning"))
+                .when(F.col("river_discharge") >= F.col("p90_discharge"), F.lit("Watch"))
+                .otherwise(F.lit("Normal")),
+            )
+            .select(
+                "station",
+                "date",
+                "lat",
+                "lon",
+                F.col("river_discharge").alias("forecast_discharge"),
+                "forecast_rain_mm",
+                "forecast_peak_hourly_mm",
+                "median_discharge",
+                "p90_discharge",
+                "p95_discharge",
+                "p99_discharge",
+                "forecast_flow_ratio",
+                "forecast_risk_level",
+            )
+        )
+        forecast_risk.write.mode("overwrite").parquet(f"s3://{bucket}/gold/forecast_risk/")
+
+    # 6. Gold: data_quality summary
+    if prefix_has_objects(s3_client, bucket, "silver/data_quality_metrics/"):
+        dq = spark.read.parquet(f"s3://{bucket}/silver/data_quality_metrics/")
+        dq.write.mode("overwrite").parquet(f"s3://{bucket}/gold/data_quality/")
+
+    obs.unpersist()
+    job.commit()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,238 @@
+{
+  "Comment": "Flood Risk batch pipeline: ingest -> Bronze to Silver -> Silver to Gold -> crawler -> notify.",
+  "TimeoutSeconds": 3600,
+  "StartAt": "Skip Ingest?",
+  "States": {
+    "Skip Ingest?": {
+      "Type": "Choice",
+      "Comment": "Optional shortcut: pass {\"skip_ingest\": true} to skip API pull and only sweep S3 bronze into Silver and Gold.",
+      "Choices": [
+        {
+          "Variable": "$.skip_ingest",
+          "IsPresent": true,
+          "Next": "Skip Flag Value?"
+        }
+      ],
+      "Default": "Batch Ingest"
+    },
+    "Skip Flag Value?": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.skip_ingest",
+          "BooleanEquals": true,
+          "Next": "Bronze to Silver"
+        }
+      ],
+      "Default": "Batch Ingest"
+    },
+    "Batch Ingest": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${lambda_name}",
+        "Payload.$": "$"
+      },
+      "ResultPath": "$.ingest",
+      "TimeoutSeconds": 600,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException",
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 10,
+          "MaxAttempts": 2,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "Notify Failure"
+        }
+      ],
+      "Next": "Bronze to Silver"
+    },
+    "Bronze to Silver": {
+      "Type": "Task",
+      "Comment": "Glue raises job FAILED if DQDL quarantine exceeds 20 percent of rows.",
+      "Resource": "arn:aws:states:::glue:startJobRun.sync",
+      "Parameters": {
+        "JobName": "${silver_job_name}"
+      },
+      "ResultPath": "$.silver",
+      "TimeoutSeconds": 600,
+      "Retry": [
+        {
+          "ErrorEquals": ["Glue.ConcurrentRunsExceededException"],
+          "IntervalSeconds": 30,
+          "MaxAttempts": 3,
+          "BackoffRate": 2.0
+        },
+        {
+          "ErrorEquals": ["States.TaskFailed"],
+          "IntervalSeconds": 30,
+          "MaxAttempts": 1,
+          "BackoffRate": 1.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "Notify Failure"
+        }
+      ],
+      "Next": "Silver to Gold"
+    },
+    "Silver to Gold": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::glue:startJobRun.sync",
+      "Parameters": {
+        "JobName": "${gold_job_name}"
+      },
+      "ResultPath": "$.gold",
+      "TimeoutSeconds": 600,
+      "Retry": [
+        {
+          "ErrorEquals": ["Glue.ConcurrentRunsExceededException"],
+          "IntervalSeconds": 30,
+          "MaxAttempts": 3,
+          "BackoffRate": 2.0
+        },
+        {
+          "ErrorEquals": ["States.TaskFailed"],
+          "IntervalSeconds": 30,
+          "MaxAttempts": 1,
+          "BackoffRate": 1.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "Notify Failure"
+        }
+      ],
+      "Next": "Start Crawler"
+    },
+    "Start Crawler": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:glue:startCrawler",
+      "Parameters": {
+        "Name": "${crawler_name}"
+      },
+      "ResultPath": "$.crawlerStart",
+      "Catch": [
+        {
+          "ErrorEquals": ["Glue.CrawlerRunningException"],
+          "ResultPath": null,
+          "Next": "Wait For Crawler"
+        },
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "Notify Failure"
+        }
+      ],
+      "Next": "Wait For Crawler"
+    },
+    "Wait For Crawler": {
+      "Type": "Wait",
+      "Seconds": 20,
+      "Next": "Get Crawler"
+    },
+    "Get Crawler": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:glue:getCrawler",
+      "Parameters": {
+        "Name": "${crawler_name}"
+      },
+      "ResultPath": "$.crawler",
+      "Retry": [
+        {
+          "ErrorEquals": ["States.TaskFailed"],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 2,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "Notify Failure"
+        }
+      ],
+      "Next": "Crawler Done?"
+    },
+    "Crawler Done?": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "And": [
+            {
+              "Variable": "$.crawler.Crawler.State",
+              "StringEquals": "READY"
+            },
+            {
+              "Variable": "$.crawler.Crawler.LastCrawl.Status",
+              "IsPresent": true
+            },
+            {
+              "Variable": "$.crawler.Crawler.LastCrawl.Status",
+              "StringEquals": "SUCCEEDED"
+            }
+          ],
+          "Next": "Notify Success"
+        },
+        {
+          "Or": [
+            {
+              "Variable": "$.crawler.Crawler.State",
+              "StringEquals": "RUNNING"
+            },
+            {
+              "Variable": "$.crawler.Crawler.State",
+              "StringEquals": "STOPPING"
+            }
+          ],
+          "Next": "Wait For Crawler"
+        }
+      ],
+      "Default": "Notify Failure"
+    },
+    "Notify Success": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${sns_topic_arn}",
+        "Subject": "Flood Risk batch pipeline SUCCEEDED",
+        "Message.$": "States.Format('Execution {} finished. Gold tables refreshed; Athena and QuickSight are up to date.', $$.Execution.Id)"
+      },
+      "ResultPath": null,
+      "End": true
+    },
+    "Notify Failure": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${sns_topic_arn}",
+        "Subject": "Flood Risk batch pipeline FAILED",
+        "Message.$": "States.Format('Execution {} failed. State input (includes error if any): {}', $$.Execution.Id, States.JsonToString($))"
+      },
+      "ResultPath": null,
+      "Next": "Pipeline Failed"
+    },
+    "Pipeline Failed": {
+      "Type": "Fail",
+      "Error": "PipelineFailed",
+      "Cause": "A batch pipeline step failed, timed out, or the crawler did not finish successfully. See the SNS alert and the execution history."
+    }
+  }
+}

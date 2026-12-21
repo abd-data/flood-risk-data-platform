@@ -19,12 +19,12 @@ pipeline {
         )
         string(
             name: 'START_DATE',
-            defaultValue: '',
+            defaultValue: '2021-01-01',
             description: 'Optional backfill start date (YYYY-MM-DD)'
         )
         string(
             name: 'END_DATE',
-            defaultValue: '',
+            defaultValue: '2026-06-15',
             description: 'Optional backfill end date (YYYY-MM-DD)'
         )
     }

@@ -346,11 +346,21 @@ def process_gdacs(
     return seen_run_dates
 
 
+def source_priority_expr(source_col):
+    """Lower rank wins reconciliation: verified batch archive beats provisional stream."""
+    return (
+        F.when(source_col == "batch", F.lit(1))
+        .when(source_col == "stream", F.lit(2))
+        .otherwise(F.lit(3))
+    )
+
+
 def coalesce_with_existing(new_df: DataFrame, existing_df: DataFrame) -> DataFrame:
     """Losslessly merge new rows over existing rows on (station, date).
 
-    If a newer pull only updated weather OR discharge, keep the untouched
-    measurements from the existing Silver row instead of overwriting with NULL.
+    Reconciliation rule: verified 'batch' archive always takes priority over
+    provisional 'stream' rows; within the same source, newer ingested_at wins.
+    If the winning row has a NULL measurement, keep the non-NULL value from the other.
     """
     value_cols = [
         "precipitation_sum",
@@ -361,8 +371,12 @@ def coalesce_with_existing(new_df: DataFrame, existing_df: DataFrame) -> DataFra
         "river_discharge",
     ]
     joined = existing_df.alias("e").join(new_df.alias("n"), on=["station", "date"], how="full_outer")
+    new_prio = source_priority_expr(F.col("n.source_layer"))
+    old_prio = source_priority_expr(F.col("e.source_layer"))
     new_wins = F.col("n.ingested_at").isNotNull() & (
-        F.col("e.ingested_at").isNull() | (F.col("n.ingested_at") >= F.col("e.ingested_at"))
+        F.col("e.ingested_at").isNull()
+        | (new_prio < old_prio)
+        | ((new_prio == old_prio) & (F.col("n.ingested_at") >= F.col("e.ingested_at")))
     )
 
     select_exprs = [F.col("station"), F.col("date")]
@@ -524,8 +538,12 @@ def main() -> None:
         rows_in_incoming = incoming.count()
         non_dq_in = incoming.filter(F.col("source_layer") != "dq_test")
         dq_only_in = incoming.filter(F.col("source_layer") == "dq_test")
+        w_obs_reconcile = Window.partitionBy("station", "date").orderBy(
+            source_priority_expr(F.col("source_layer")).asc(),
+            F.col("ingested_at").desc(),
+        )
         non_dq_dedup = (
-            non_dq_in.withColumn("_rn", F.row_number().over(w_obs)).filter(F.col("_rn") == 1).drop("_rn")
+            non_dq_in.withColumn("_rn", F.row_number().over(w_obs_reconcile)).filter(F.col("_rn") == 1).drop("_rn")
         )
         cross_dupes = non_dq_in.count() - non_dq_dedup.count()
         duplicates_removed = int(weather_dupes + discharge_dupes + cross_dupes)

@@ -27,3 +27,21 @@ resource "aws_s3_object" "stations_lookup" {
   source = var.stations_csv_path
   etag   = filemd5(var.stations_csv_path)
 }
+
+# Auto-expire raw streaming files after 90 days once Batch reconciles them into Silver/Gold.
+resource "aws_s3_bucket_lifecycle_configuration" "stream_retention" {
+  bucket = aws_s3_bucket.data_lake.id
+
+  rule {
+    id     = "expire-raw-stream-after-90-days"
+    status = "Enabled"
+
+    filter {
+      prefix = "bronze/stream/"
+    }
+
+    expiration {
+      days = 90
+    }
+  }
+}

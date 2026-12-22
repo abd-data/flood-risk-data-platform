@@ -1,8 +1,26 @@
 {
   "Comment": "Flood Risk batch pipeline: ingest -> Bronze to Silver -> Silver to Gold -> crawler -> notify.",
   "TimeoutSeconds": 3600,
-  "StartAt": "Skip Ingest?",
+  "StartAt": "Check Force Refresh?",
   "States": {
+    "Check Force Refresh?": {
+      "Type": "Choice",
+      "Comment": "Default force_full_refresh to false when omitted (e.g., EventBridge daily runs).",
+      "Choices": [
+        {
+          "Variable": "$.force_full_refresh",
+          "IsPresent": true,
+          "Next": "Skip Ingest?"
+        }
+      ],
+      "Default": "Default Force Refresh"
+    },
+    "Default Force Refresh": {
+      "Type": "Pass",
+      "Result": false,
+      "ResultPath": "$.force_full_refresh",
+      "Next": "Skip Ingest?"
+    },
     "Skip Ingest?": {
       "Type": "Choice",
       "Comment": "Optional shortcut: pass {\"skip_ingest\": true} to skip API pull and only sweep S3 bronze into Silver and Gold.",
@@ -63,7 +81,10 @@
       "Comment": "Glue raises job FAILED if DQDL quarantine exceeds 20 percent of rows.",
       "Resource": "arn:aws:states:::glue:startJobRun.sync",
       "Parameters": {
-        "JobName": "${silver_job_name}"
+        "JobName": "${silver_job_name}",
+        "Arguments": {
+          "--FORCE_FULL_REFRESH.$": "States.JsonToString($.force_full_refresh)"
+        }
       },
       "ResultPath": "$.silver",
       "TimeoutSeconds": 600,
@@ -94,7 +115,10 @@
       "Type": "Task",
       "Resource": "arn:aws:states:::glue:startJobRun.sync",
       "Parameters": {
-        "JobName": "${gold_job_name}"
+        "JobName": "${gold_job_name}",
+        "Arguments": {
+          "--FORCE_FULL_REFRESH.$": "States.JsonToString($.force_full_refresh)"
+        }
       },
       "ResultPath": "$.gold",
       "TimeoutSeconds": 600,

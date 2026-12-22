@@ -4,13 +4,18 @@ pipeline {
     parameters {
         booleanParam(
             name: 'TRIGGER_PIPELINE',
-            defaultValue: true,
-            description: 'Uncheck to deploy Terraform/code only without running Step Functions'
+            defaultValue: false,
+            description: 'Check to run Step Functions after Terraform apply (uncheck to deploy code only)'
         )
         booleanParam(
             name: 'SKIP_INGEST',
             defaultValue: false,
-            description: 'Check to skip API calls in Lambda 1 and only reprocess S3 bronze/'
+            description: 'Check to skip API calls in Lambda 1 and only process S3 bronze/'
+        )
+        booleanParam(
+            name: 'FORCE_FULL_REFRESH',
+            defaultValue: false,
+            description: 'Check to ignore watermark.json and rebuild all years in Silver and Gold'
         )
         string(
             name: 'DAYS_BACK',
@@ -19,12 +24,12 @@ pipeline {
         )
         string(
             name: 'START_DATE',
-            defaultValue: '2021-01-01',
+            defaultValue: '',
             description: 'Optional backfill start date (YYYY-MM-DD)'
         )
         string(
             name: 'END_DATE',
-            defaultValue: '2026-06-15',
+            defaultValue: '',
             description: 'Optional backfill end date (YYYY-MM-DD)'
         )
     }
@@ -120,6 +125,7 @@ pipeline {
 import json, os
 data = {
     "skip_ingest": os.environ["SKIP_INGEST"].lower() == "true",
+    "force_full_refresh": os.environ["FORCE_FULL_REFRESH"].lower() == "true",
     "days_back": int(os.environ.get("DAYS_BACK") or "3"),
 }
 start_date = os.environ.get("START_DATE", "").strip()

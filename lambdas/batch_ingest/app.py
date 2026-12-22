@@ -23,7 +23,6 @@ import boto3
 
 ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
 FLOOD_URL = "https://flood-api.open-meteo.com/v1/flood"
-FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 GDACS_SEARCH_URL = "https://www.gdacs.org/gdacsapi/api/events/geteventlist/SEARCH"
 
 WEATHER_VARIABLES = [
@@ -34,13 +33,10 @@ WEATHER_VARIABLES = [
     "temperature_2m_mean",
 ]
 DISCHARGE_VARIABLES = ["river_discharge"]
-FORECAST_WEATHER_VARIABLES = ["precipitation"]
 
 DEFAULT_SOURCES = [
     "weather_history",
     "discharge_history",
-    "forecast_weather",
-    "forecast_discharge",
     "gdacs",
 ]
 
@@ -252,13 +248,11 @@ def _ingest_gdacs(
 
 
 def lambda_handler(event: dict[str, Any] | None, context: Any) -> dict[str, Any]:
-    """Ingest weather/discharge history, forecasts, and GDACS alerts to S3."""
+    """Ingest weather/discharge history and GDACS alerts to S3."""
     evt = event or {}
     bucket = os.environ["S3_BUCKET"]
     stations_key = os.environ.get("STATIONS_KEY", "bronze/lookup/stations.csv")
     delay_sec = float(os.environ.get("REQUEST_DELAY_SEC", "1.5"))
-    forecast_weather_days = int(evt.get("forecast_weather_days") or 7)
-    forecast_discharge_days = int(evt.get("forecast_discharge_days") or 14)
     sources = evt.get("sources") or DEFAULT_SOURCES
 
     start_date, end_date = resolve_date_window(evt)
@@ -301,38 +295,6 @@ def lambda_handler(event: dict[str, Any] | None, context: Any) -> dict[str, Any]
             ingested_at=ingested_at,
             delay_sec=delay_sec,
             meta_extra={"start_date": start_date, "end_date": end_date},
-        )
-
-    if "forecast_weather" in sources:
-        counts["forecast_weather"] = _ingest_open_meteo(
-            s3_client=s3_client,
-            bucket=bucket,
-            source="forecast_weather",
-            endpoint=FORECAST_URL,
-            stations=stations,
-            section_key="hourly",
-            variables=FORECAST_WEATHER_VARIABLES,
-            extra_params={"forecast_days": forecast_weather_days},
-            run_id=run_id,
-            ingested_at=ingested_at,
-            delay_sec=delay_sec,
-            meta_extra={"forecast_days": forecast_weather_days},
-        )
-
-    if "forecast_discharge" in sources:
-        counts["forecast_discharge"] = _ingest_open_meteo(
-            s3_client=s3_client,
-            bucket=bucket,
-            source="forecast_discharge",
-            endpoint=FLOOD_URL,
-            stations=stations,
-            section_key="daily",
-            variables=DISCHARGE_VARIABLES,
-            extra_params={"forecast_days": forecast_discharge_days},
-            run_id=run_id,
-            ingested_at=ingested_at,
-            delay_sec=delay_sec,
-            meta_extra={"forecast_days": forecast_discharge_days},
         )
 
     if "gdacs" in sources:

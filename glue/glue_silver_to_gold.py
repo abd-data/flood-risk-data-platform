@@ -1,12 +1,12 @@
 """AWS Glue 4.0 PySpark Job 2: Silver -> Gold + station_thresholds.json.
 
-Produces 6 analytics-ready Parquet tables under s3://<bucket>/gold/ plus a
+Produces 5 analytics-ready Parquet tables under s3://<bucket>/gold/ plus a
 lightweight station_thresholds.json file for Phase 2 Lambda 2 cold-start alerts.
 
 Incremental mode (default): reads silver/_meta/watermark.json and overwrites
 ONLY the updated year= partition(s) of gold/daily_flood_risk/, while keeping
 small summary tables (station_thresholds, lag_summary, gdacs_matches,
-forecast_risk, data_quality) accurate.
+data_quality) accurate.
 
 Pass --FORCE_FULL_REFRESH true to rebuild all years in gold/daily_flood_risk/.
 """
@@ -257,63 +257,7 @@ def main() -> None:
         )
         gdacs_matches.write.mode("overwrite").parquet(f"s3://{bucket}/gold/gdacs_matches/")
 
-    # 5. Gold: forecast_risk (forecast discharge + daily forecast rain vs thresholds)
-    if prefix_has_objects(s3_client, bucket, "silver/forecast_discharge/"):
-        fd = spark.read.parquet(f"s3://{bucket}/silver/forecast_discharge/")
-        if prefix_has_objects(s3_client, bucket, "silver/forecast_weather/"):
-            fw_daily = (
-                spark.read.parquet(f"s3://{bucket}/silver/forecast_weather/")
-                .withColumn("date", F.to_date("hour"))
-                .groupBy("station", "date")
-                .agg(
-                    F.sum("precipitation").alias("forecast_rain_mm"),
-                    F.max("precipitation").alias("forecast_peak_hourly_mm"),
-                )
-            )
-            fc = fd.join(fw_daily, on=["station", "date"], how="left")
-        else:
-            fc = fd.withColumn("forecast_rain_mm", F.lit(None).cast("double")).withColumn(
-                "forecast_peak_hourly_mm", F.lit(None).cast("double")
-            )
-
-        forecast_risk = (
-            fc.join(
-                thresholds.select(
-                    "station", "lat", "lon", "median_discharge", "p90_discharge", "p95_discharge", "p99_discharge"
-                ),
-                on="station",
-                how="inner",
-            )
-            .withColumn(
-                "forecast_flow_ratio",
-                F.when(F.col("median_discharge") > 0, F.col("river_discharge") / F.col("median_discharge")),
-            )
-            .withColumn(
-                "forecast_risk_level",
-                F.when(F.col("river_discharge") >= F.col("p99_discharge"), F.lit("Extreme"))
-                .when(F.col("river_discharge") >= F.col("p95_discharge"), F.lit("Warning"))
-                .when(F.col("river_discharge") >= F.col("p90_discharge"), F.lit("Watch"))
-                .otherwise(F.lit("Normal")),
-            )
-            .select(
-                "station",
-                "date",
-                "lat",
-                "lon",
-                F.col("river_discharge").alias("forecast_discharge"),
-                "forecast_rain_mm",
-                "forecast_peak_hourly_mm",
-                "median_discharge",
-                "p90_discharge",
-                "p95_discharge",
-                "p99_discharge",
-                "forecast_flow_ratio",
-                "forecast_risk_level",
-            )
-        )
-        forecast_risk.write.mode("overwrite").parquet(f"s3://{bucket}/gold/forecast_risk/")
-
-    # 6. Gold: data_quality summary
+    # 5. Gold: data_quality summary
     if prefix_has_objects(s3_client, bucket, "silver/data_quality_metrics/"):
         dq = spark.read.parquet(f"s3://{bucket}/silver/data_quality_metrics/")
         dq.write.mode("overwrite").parquet(f"s3://{bucket}/gold/data_quality/")

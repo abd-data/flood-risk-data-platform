@@ -101,9 +101,9 @@ class TestLambdaBatchIngest(unittest.TestCase):
 
         self.assertEqual(result["status"], "SUCCEEDED")
         self.assertEqual(result["stations_count"], 2)
-        # 2 stations * 4 Open-Meteo feeds + 1 GDACS page = 9 files
-        self.assertEqual(result["total_files"], 9)
-        self.assertEqual(fake_s3.put_object.call_count, 9)
+        # 2 stations * 2 Open-Meteo feeds + 1 GDACS page = 5 files
+        self.assertEqual(result["total_files"], 5)
+        self.assertEqual(fake_s3.put_object.call_count, 5)
 
         first_call = fake_s3.put_object.call_args_list[0].kwargs
         self.assertEqual(first_call["Bucket"], "test-nepal-lake")

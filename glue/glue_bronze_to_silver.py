@@ -301,76 +301,15 @@ def merge_and_overwrite_silver_table(
         delete_prefix(s3_client, bucket, stage_prefix)
 
 
-def process_forecasts_and_gdacs(
+def process_gdacs(
     spark,
     s3_client,
     bucket: str,
-    stations_df: DataFrame,
     last_batch_run_date: str | None,
     force_full: bool,
 ) -> list[str]:
-    """Process only new run_date= folders for companion Silver tables. Returns max run_dates seen."""
+    """Process only new run_date= folders for GDACS Silver table. Returns max run_dates seen."""
     seen_run_dates: list[str] = []
-
-    # Hourly forecast weather
-    fw_paths, fw_max = select_new_batch_paths(s3_client, bucket, "forecast_weather", last_batch_run_date, force_full)
-    if fw_paths:
-        raw_fw = ensure_meta_cols(read_json_paths(spark, fw_paths))
-        fw = (
-            raw_fw.select(
-                "station_slug",
-                "ingested_at",
-                F.explode(
-                    F.arrays_zip(
-                        F.col("hourly.time").alias("hour"),
-                        F.col("hourly.precipitation").alias("precipitation"),
-                    )
-                ).alias("r"),
-            )
-            .select(
-                "station_slug",
-                F.to_timestamp(F.col("r.hour")).alias("hour"),
-                F.col("r.precipitation").cast(DoubleType()).alias("precipitation"),
-                "ingested_at",
-            )
-            .join(stations_df.select("station_slug", "station"), on="station_slug", how="inner")
-            .drop("station_slug")
-        )
-        merge_and_overwrite_silver_table(
-            spark, s3_client, bucket, "silver/forecast_weather/", fw, ["station", "hour"], force_full
-        )
-        if fw_max:
-            seen_run_dates.append(fw_max)
-
-    # Daily forecast discharge
-    fd_paths, fd_max = select_new_batch_paths(s3_client, bucket, "forecast_discharge", last_batch_run_date, force_full)
-    if fd_paths:
-        raw_fd = ensure_meta_cols(read_json_paths(spark, fd_paths))
-        fd = (
-            raw_fd.select(
-                "station_slug",
-                "ingested_at",
-                F.explode(
-                    F.arrays_zip(
-                        F.col("daily.time").alias("date"),
-                        F.col("daily.river_discharge").alias("river_discharge"),
-                    )
-                ).alias("r"),
-            )
-            .select(
-                "station_slug",
-                F.to_date(F.col("r.date")).alias("date"),
-                F.col("r.river_discharge").cast(DoubleType()).alias("river_discharge"),
-                "ingested_at",
-            )
-            .join(stations_df.select("station_slug", "station"), on="station_slug", how="inner")
-            .drop("station_slug")
-        )
-        merge_and_overwrite_silver_table(
-            spark, s3_client, bucket, "silver/forecast_discharge/", fd, ["station", "date"], force_full
-        )
-        if fd_max:
-            seen_run_dates.append(fd_max)
 
     # GDACS disaster alerts (Nepal filter)
     g_paths, g_max = select_new_batch_paths(s3_client, bucket, "gdacs", last_batch_run_date, force_full)
@@ -721,9 +660,9 @@ def main() -> None:
     else:
         print(json.dumps({"message": "No new weather/discharge/stream folders to process."}))
 
-    # 5. Companion Silver tables (incremental by run_date=)
-    companion_run_dates = process_forecasts_and_gdacs(
-        spark, s3_client, bucket, stations_df, last_batch_run_date, is_full_refresh
+    # 5. Companion Silver table (incremental by run_date=)
+    companion_run_dates = process_gdacs(
+        spark, s3_client, bucket, last_batch_run_date, is_full_refresh
     )
     all_new_run_dates = batch_run_dates + companion_run_dates
     new_last_batch_run = max(all_new_run_dates) if all_new_run_dates else (wm or {}).get("last_batch_run_date")

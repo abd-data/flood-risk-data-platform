@@ -124,7 +124,11 @@ def apply_scd2_thresholds(spark, s3_client, bucket: str, snapshot_df, run_date_s
 
         old_sig = existing_active.withColumn("_old_sig", _threshold_signature_expr())
         new_sig = snapshot_df.withColumn("_new_sig", _threshold_signature_expr())
-        joined = old_sig.alias("o").join(new_sig.alias("n"), on="station", how="full_outer")
+        joined = old_sig.alias("o").join(
+            new_sig.alias("n"),
+            on=F.col("o.station") == F.col("n.station"),
+            how="full_outer",
+        )
 
         # 1. Unchanged active stations: keep valid_from, update counters in place.
         unchanged = joined.filter(

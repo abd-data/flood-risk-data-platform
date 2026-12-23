@@ -96,3 +96,17 @@ module "eventbridge" {
   role_arn        = module.iam.eventbridge_role_arn
   sns_topic_arn   = module.sns.topic_arn
 }
+
+# ── Phase 2 Streaming: Kinesis + Firehose (bronze/stream/) + Lambda 2 + DynamoDB Dedupe + SQS DLQ ──
+module "kinesis" {
+  count                = var.enable_streaming ? 1 : 0
+  source               = "./modules/kinesis"
+  project_name         = var.project_name
+  bucket_name          = module.s3.bucket_name
+  bucket_arn           = module.s3.bucket_arn
+  sns_topic_arn        = module.sns.topic_arn
+  source_dir           = "${path.root}/lambdas/stream_alerts"
+  output_zip_path      = "${path.root}/.build/stream_alerts.zip"
+  alert_min_level      = var.alert_min_level
+  skip_freshness_check = var.skip_freshness_check
+}

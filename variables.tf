@@ -53,3 +53,22 @@ variable "request_delay_sec" {
   type        = string
   default     = "1.5"
 }
+
+# ── Phase 2 Streaming Controls ──
+variable "enable_streaming" {
+  description = "Deploy Kinesis stream, Firehose, Lambda 2, SQS DLQ, and DynamoDB dedupe table"
+  type        = bool
+  default     = true
+}
+
+variable "alert_min_level" {
+  description = "Minimum alert level for SNS digest email (Warning for p95+, Extreme for p99+)"
+  type        = string
+  default     = "Warning"
+}
+
+variable "skip_freshness_check" {
+  description = "Set true only for historical demo replays (e.g., 2026-08-26); set false in production"
+  type        = bool
+  default     = true
+}

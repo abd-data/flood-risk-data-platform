@@ -37,3 +37,28 @@ output "sns_topic_arn" {
   description = "SNS alert topic ARN"
   value       = module.sns.topic_arn
 }
+
+output "kinesis_stream_name" {
+  description = "Kinesis Data Stream name (when enable_streaming = true)"
+  value       = var.enable_streaming ? module.kinesis[0].stream_name : null
+}
+
+output "firehose_name" {
+  description = "Kinesis Firehose delivery stream name (when enable_streaming = true)"
+  value       = var.enable_streaming ? module.kinesis[0].firehose_name : null
+}
+
+output "stream_dlq_url" {
+  description = "SQS Dead Letter Queue URL for invalid streaming events"
+  value       = var.enable_streaming ? module.kinesis[0].dlq_url : null
+}
+
+output "alert_dedupe_table" {
+  description = "DynamoDB table name for alert deduplication"
+  value       = var.enable_streaming ? module.kinesis[0].alert_dedupe_table : null
+}
+
+output "stream_alerts_lambda" {
+  description = "Lambda 2 stream_alerts function name"
+  value       = var.enable_streaming ? module.kinesis[0].stream_alerts_lambda : null
+}

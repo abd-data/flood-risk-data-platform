@@ -26,6 +26,184 @@ from pyspark.sql import Window
 from pyspark.sql import functions as F
 
 WATERMARK_KEY = "silver/_meta/watermark.json"
+THRESHOLDS_STAGE_PREFIX = "tmp/station_thresholds_stage/"
+THRESHOLD_COLS = [
+    "station",
+    "lat",
+    "lon",
+    "elev",
+    "median_discharge",
+    "p90_discharge",
+    "p95_discharge",
+    "p99_discharge",
+    "max_discharge",
+    "mean_discharge",
+    "obs_count",
+    "valid_from",
+    "valid_to",
+    "is_current",
+]
+
+
+def delete_prefix(s3_client, bucket: str, prefix: str) -> None:
+    """Remove all temporary objects under a staging prefix."""
+    token: str | None = None
+    while True:
+        kwargs = {"Bucket": bucket, "Prefix": prefix}
+        if token:
+            kwargs["ContinuationToken"] = token
+        resp = s3_client.list_objects_v2(**kwargs)
+        objects = [{"Key": obj["Key"]} for obj in resp.get("Contents", [])]
+        if objects:
+            s3_client.delete_objects(Bucket=bucket, Delete={"Objects": objects, "Quiet": True})
+        if not resp.get("IsTruncated"):
+            break
+        token = resp.get("NextContinuationToken")
+
+
+def _threshold_signature_expr(prefix: str = ""):
+    """Rounded attribute key used to detect real SCD Type 2 threshold/pin changes."""
+    def c(name: str):
+        return F.col(f"{prefix}{name}")
+
+    return F.concat_ws(
+        "|",
+        F.coalesce(F.round(c("lat"), 5).cast("string"), F.lit("")),
+        F.coalesce(F.round(c("lon"), 5).cast("string"), F.lit("")),
+        F.coalesce(F.round(c("elev"), 2).cast("string"), F.lit("")),
+        F.coalesce(F.round(c("median_discharge"), 2).cast("string"), F.lit("")),
+        F.coalesce(F.round(c("p90_discharge"), 2).cast("string"), F.lit("")),
+        F.coalesce(F.round(c("p95_discharge"), 2).cast("string"), F.lit("")),
+        F.coalesce(F.round(c("p99_discharge"), 2).cast("string"), F.lit("")),
+    )
+
+
+def apply_scd2_thresholds(spark, s3_client, bucket: str, snapshot_df, run_date_str: str):
+    """Maintain SCD Type 2 history on gold/station_thresholds/.
+
+    Tracks changes to coordinates (lat/lon/elev) and flood thresholds
+    (median/p90/p95/p99). Rolling summary counters (max/mean/obs_count) update
+    in place on the active row so incremental daily runs do not create noisy
+    versions unless a threshold or coordinate genuinely changes.
+
+    Returns a DataFrame containing ONLY active rows (is_current == True).
+    """
+    target_prefix = "gold/station_thresholds/"
+    target_path = f"s3://{bucket}/{target_prefix}"
+    stage_path = f"s3://{bucket}/{THRESHOLDS_STAGE_PREFIX}"
+    run_date_col = F.to_date(F.lit(run_date_str))
+    null_date = F.lit(None).cast("date")
+
+    if not prefix_has_objects(s3_client, bucket, target_prefix):
+        initial = (
+            snapshot_df.withColumn("valid_from", run_date_col)
+            .withColumn("valid_to", null_date)
+            .withColumn("is_current", F.lit(True))
+            .select(*THRESHOLD_COLS)
+        )
+        initial.write.mode("overwrite").parquet(target_path)
+        return initial
+
+    try:
+        # Stage existing Parquet before overwriting target_path.
+        spark.read.parquet(target_path).write.mode("overwrite").parquet(stage_path)
+        existing = spark.read.parquet(stage_path)
+        existing_cols = set(existing.columns)
+
+        # Upgrade legacy SCD Type 1 rows transparently on first SCD2 run.
+        if "valid_from" not in existing_cols:
+            existing = existing.withColumn("valid_from", F.to_date(F.lit("2021-01-01")))
+        if "valid_to" not in existing_cols:
+            existing = existing.withColumn("valid_to", null_date)
+        if "is_current" not in existing_cols:
+            existing = existing.withColumn("is_current", F.lit(True))
+        existing = existing.select(*THRESHOLD_COLS)
+
+        history_closed = existing.filter(F.col("is_current") == False)  # noqa: E712
+        existing_active = existing.filter(F.col("is_current") == True)  # noqa: E712
+
+        old_sig = existing_active.withColumn("_old_sig", _threshold_signature_expr())
+        new_sig = snapshot_df.withColumn("_new_sig", _threshold_signature_expr())
+        joined = old_sig.alias("o").join(new_sig.alias("n"), on="station", how="full_outer")
+
+        # 1. Unchanged active stations: keep valid_from, update counters in place.
+        unchanged = joined.filter(
+            F.col("o.station").isNotNull()
+            & F.col("n.station").isNotNull()
+            & (F.col("o._old_sig") == F.col("n._new_sig"))
+        ).select(
+            F.col("n.station").alias("station"),
+            F.col("n.lat").alias("lat"),
+            F.col("n.lon").alias("lon"),
+            F.col("n.elev").alias("elev"),
+            F.col("n.median_discharge").alias("median_discharge"),
+            F.col("n.p90_discharge").alias("p90_discharge"),
+            F.col("n.p95_discharge").alias("p95_discharge"),
+            F.col("n.p99_discharge").alias("p99_discharge"),
+            F.col("n.max_discharge").alias("max_discharge"),
+            F.col("n.mean_discharge").alias("mean_discharge"),
+            F.col("n.obs_count").alias("obs_count"),
+            F.col("o.valid_from").alias("valid_from"),
+            null_date.alias("valid_to"),
+            F.lit(True).alias("is_current"),
+        )
+
+        # 2. Changed or removed stations: close previous active row.
+        closed_now = joined.filter(
+            F.col("o.station").isNotNull()
+            & (F.col("n.station").isNull() | (F.col("o._old_sig") != F.col("n._new_sig")))
+        ).select(
+            F.col("o.station").alias("station"),
+            F.col("o.lat").alias("lat"),
+            F.col("o.lon").alias("lon"),
+            F.col("o.elev").alias("elev"),
+            F.col("o.median_discharge").alias("median_discharge"),
+            F.col("o.p90_discharge").alias("p90_discharge"),
+            F.col("o.p95_discharge").alias("p95_discharge"),
+            F.col("o.p99_discharge").alias("p99_discharge"),
+            F.col("o.max_discharge").alias("max_discharge"),
+            F.col("o.mean_discharge").alias("mean_discharge"),
+            F.col("o.obs_count").alias("obs_count"),
+            F.col("o.valid_from").alias("valid_from"),
+            F.when(F.col("o.valid_from") < run_date_col, F.date_sub(run_date_col, 1))
+            .otherwise(run_date_col)
+            .alias("valid_to"),
+            F.lit(False).alias("is_current"),
+        )
+
+        # 3. Changed or brand-new stations: open new active row.
+        opened_now = joined.filter(
+            F.col("n.station").isNotNull()
+            & (F.col("o.station").isNull() | (F.col("o._old_sig") != F.col("n._new_sig")))
+        ).select(
+            F.col("n.station").alias("station"),
+            F.col("n.lat").alias("lat"),
+            F.col("n.lon").alias("lon"),
+            F.col("n.elev").alias("elev"),
+            F.col("n.median_discharge").alias("median_discharge"),
+            F.col("n.p90_discharge").alias("p90_discharge"),
+            F.col("n.p95_discharge").alias("p95_discharge"),
+            F.col("n.p99_discharge").alias("p99_discharge"),
+            F.col("n.max_discharge").alias("max_discharge"),
+            F.col("n.mean_discharge").alias("mean_discharge"),
+            F.col("n.obs_count").alias("obs_count"),
+            run_date_col.alias("valid_from"),
+            null_date.alias("valid_to"),
+            F.lit(True).alias("is_current"),
+        )
+
+        final_all = (
+            history_closed.unionByName(closed_now)
+            .unionByName(unchanged)
+            .unionByName(opened_now)
+            .cache()
+        )
+        final_all.write.mode("overwrite").parquet(target_path)
+        active_out = final_all.filter(F.col("is_current") == True).cache()  # noqa: E712
+        final_all.unpersist()
+        return active_out
+    finally:
+        delete_prefix(s3_client, bucket, THRESHOLDS_STAGE_PREFIX)
 
 
 def _has_cli_arg(name: str) -> bool:
@@ -96,9 +274,10 @@ def main() -> None:
 
     obs = spark.read.parquet(f"s3://{bucket}/silver/daily_observations/").cache()
 
-    # 1. Gold: station_thresholds (10 rows) + JSON lookup for Lambda 2
+    # 1. Gold: station_thresholds (SCD Type 2 history) + JSON lookup for Lambda 2 (active rows only)
+    run_date_str = run_ts[:10]
     if rebuild_all_years or updated_years or not prefix_has_objects(s3_client, bucket, "gold/station_thresholds/"):
-        thresholds = obs.groupBy("station", "lat", "lon", "elev").agg(
+        thresholds_snapshot = obs.groupBy("station", "lat", "lon", "elev").agg(
             F.expr("percentile_approx(river_discharge, 0.50, 10000)").alias("median_discharge"),
             F.expr("percentile_approx(river_discharge, 0.90, 10000)").alias("p90_discharge"),
             F.expr("percentile_approx(river_discharge, 0.95, 10000)").alias("p95_discharge"),
@@ -107,7 +286,7 @@ def main() -> None:
             F.avg("river_discharge").alias("mean_discharge"),
             F.count("*").alias("obs_count"),
         )
-        thresholds.write.mode("overwrite").parquet(f"s3://{bucket}/gold/station_thresholds/")
+        thresholds = apply_scd2_thresholds(spark, s3_client, bucket, thresholds_snapshot, run_date_str)
 
         threshold_lookup = {}
         for row in thresholds.collect():
@@ -120,6 +299,7 @@ def main() -> None:
                 "p95": round(float(row["p95_discharge"]), 4),
                 "p99": round(float(row["p99_discharge"]), 4),
                 "max": round(float(row["max_discharge"]), 4),
+                "valid_from": str(row["valid_from"]),
             }
 
         s3_client.put_object(
@@ -131,7 +311,12 @@ def main() -> None:
             ContentType="application/json",
         )
     else:
-        thresholds = spark.read.parquet(f"s3://{bucket}/gold/station_thresholds/")
+        existing_thresholds = spark.read.parquet(f"s3://{bucket}/gold/station_thresholds/")
+        thresholds = (
+            existing_thresholds.filter(F.col("is_current") == True)  # noqa: E712
+            if "is_current" in existing_thresholds.columns
+            else existing_thresholds
+        )
 
     # 2. Gold: daily_flood_risk (partitioned by year= — overwrite ONLY touched years in incremental mode)
     w_rain = Window.partitionBy("station").orderBy("date").rowsBetween(-2, 0)

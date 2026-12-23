@@ -70,9 +70,14 @@ function Clear-DedupeTable {
         foreach ($item in $scanJson.Items) {
             $keyVal = $item.dedupe_key.S
             if ($keyVal) {
-                $keyJson = "{`"dedupe_key`":{`"S`":`"$keyVal`"}}"
-                aws dynamodb delete-item --table-name $DedupeTable --key $keyJson @AwsArgs | Out-Null
-                $count++
+                $tmpKey = [System.IO.Path]::GetTempFileName()
+                try {
+                    @{ dedupe_key = @{ S = $keyVal } } | ConvertTo-Json -Depth 3 -Compress | Set-Content -Path $tmpKey -Encoding ASCII
+                    aws dynamodb delete-item --table-name $DedupeTable --key "file://$tmpKey" @AwsArgs | Out-Null
+                    if ($LASTEXITCODE -eq 0) { $count++ }
+                } finally {
+                    Remove-Item -Path $tmpKey -ErrorAction SilentlyContinue
+                }
             }
         }
     }

@@ -417,7 +417,6 @@ def main() -> None:
     # 1. Read watermark to decide full vs incremental mode
     wm = read_watermark(s3_client, bucket)
     last_batch_run_date = None if force_full_flag else (wm or {}).get("last_batch_run_date")
-    last_stream_dt = None if force_full_flag else (wm or {}).get("last_stream_dt")
     is_full_refresh = force_full_flag or wm is None
 
     print(
@@ -426,7 +425,6 @@ def main() -> None:
                 "mode": "full_refresh" if is_full_refresh else "incremental",
                 "force_full_flag": force_full_flag,
                 "previous_batch_watermark": last_batch_run_date,
-                "previous_stream_watermark": last_stream_dt,
             }
         )
     )
@@ -452,9 +450,6 @@ def main() -> None:
     )
     discharge_paths, discharge_max_rd = select_new_batch_paths(
         s3_client, bucket, "discharge_history", last_batch_run_date, is_full_refresh
-    )
-    stream_paths, stream_max_dt = select_new_stream_paths(
-        s3_client, bucket, last_stream_dt, is_full_refresh
     )
     dq_test_df = parse_dq_test(spark, s3_client, bucket)
 
@@ -521,9 +516,6 @@ def main() -> None:
             .select(*OBS_COLUMNS)
         )
 
-    stream_df = parse_stream_observations(spark, stream_paths)
-    if stream_df is not None:
-        frames_to_union.append(stream_df)
     if dq_test_df is not None:
         frames_to_union.append(dq_test_df)
 
@@ -684,7 +676,6 @@ def main() -> None:
     )
     all_new_run_dates = batch_run_dates + companion_run_dates
     new_last_batch_run = max(all_new_run_dates) if all_new_run_dates else (wm or {}).get("last_batch_run_date")
-    new_last_stream_dt = stream_max_dt if stream_max_dt else (wm or {}).get("last_stream_dt")
 
     # 6. Persist watermark ONLY after all writes & DQ checks succeed
     write_watermark(
@@ -692,7 +683,6 @@ def main() -> None:
         bucket,
         {
             "last_batch_run_date": new_last_batch_run,
-            "last_stream_dt": new_last_stream_dt,
             "updated_years": updated_years,
             "full_refresh": bool(is_full_refresh),
             "updated_at": run_ts,
@@ -703,7 +693,6 @@ def main() -> None:
             {
                 "watermark_saved": True,
                 "last_batch_run_date": new_last_batch_run,
-                "last_stream_dt": new_last_stream_dt,
                 "updated_years": updated_years,
                 "full_refresh": bool(is_full_refresh),
             }

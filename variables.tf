@@ -58,7 +58,7 @@ variable "request_delay_sec" {
 variable "enable_streaming" {
   description = "Deploy Kinesis stream, Firehose, Lambda 2, SQS DLQ, and DynamoDB dedupe table"
   type        = bool
-  default     = true
+  default     = false
 }
 
 variable "alert_min_level" {
